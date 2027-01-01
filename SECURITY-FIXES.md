@@ -263,6 +263,33 @@ but the code now refuses the logon (event 301) when the kill switch is on.
 With `Mode = 0` it still allows, like every other path. Doppio's `TacSubAuth`
 had the same line and got the same fix.
 
+## 18. Filter: an expired gate could open again — **fixed**
+
+The gate was one wall-clock timestamp, compared with the window configured at
+the moment of the logon. Two things could bring an expired gate back without a
+new code:
+
+- The clock going back into the window. "Clock moved back -> locked" only caught
+  a clock from before the opening. Changing the clock needs an administrator,
+  but a stand-alone Windows also accepts corrections of up to 15 hours from its
+  time server, so somebody who can forge NTP answers might do it from outside.
+- Raising `WindowSec`: a gate opened for 5 minutes and expired was open again
+  after `/window 3600`.
+
+The record now holds the wall clock, `GetTickCount64` and the window at opening
+time. Both clocks have to be inside the window, and a later window can only
+shorten it. The key is volatile, so a restart closes every gate. It has a new
+name, `OpenGates`, because an existing key cannot be made volatile; the
+installer deletes the old `Gate`. Filter and `/status` share one rule,
+`src/gate_record.h`.
+
+## 19. Paths around the gate — **documented, not verified on live LSA**
+
+Cleartext network logons (type 8) most likely arrive with an interactive logon
+level and pass. The filter cannot tell them from a console logon, so this is a
+README limit and an installer warning, not a code fix. The same goes for
+Kerberos logons of local accounts (LocalKDC), which would not reach MSV1_0.
+
 ---
 
 ## Before you deploy this anywhere real

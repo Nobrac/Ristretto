@@ -136,8 +136,10 @@ if ($Confirmed) {
 # used to lose PrevAuth0, Mode, WindowSec and every open gate.
 if (-not (Test-Path $cfg)) { New-Item $cfg | Out-Null }
 Set-KeyAclHard -SubKey $cfgPathRel
-if (-not (Test-Path "$cfg\Gate")) { New-Item "$cfg\Gate" | Out-Null }
-Set-KeyAclHard -SubKey "$cfgPathRel\Gate"
+# The open gates live under OpenGates, which ristretto.exe creates itself, with
+# the same ACL: it has to be a volatile key, and New-Item cannot make one. Gate
+# is where older versions kept them, for good. Nothing reads it any more.
+Remove-Item "$cfg\Gate" -Recurse -Force -ErrorAction SilentlyContinue
 
 # Remember what Auth0 was, including "nothing". The old code stored
 # 'TacSubAuth' when there was no Auth0 at all, so uninstalling invented a
@@ -176,3 +178,14 @@ $shown = if ($cur) { $cur } else { '(none)' }
 Write-Host ""
 Write-Host "Auth0: '$shown' -> 'RistrettoFilter' (saved for restore). Reboot to load."
 Write-Host "Default window is 300 s. Open a gate with: ristretto <user>"
+
+# Cleartext network logons (type 8) most likely reach MSV1_0 as an interactive
+# logon level, which the filter lets through. Not verified on live LSA yet, so
+# say it instead of guessing in silence. sshd: password logins; W3SVC: Basic auth.
+$type8 = @(Get-Service -Name 'sshd', 'W3SVC' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+if ($type8.Count -gt 0) {
+    Write-Host ""
+    Write-Warning ("Found: $($type8 -join ', '). SSH password logins and IIS Basic auth are cleartext network logons " +
+                   "(type 8), which probably pass the gate with the password alone. Set 'PasswordAuthentication no' " +
+                   "in sshd_config and leave Basic auth off.")
+}

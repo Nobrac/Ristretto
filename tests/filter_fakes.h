@@ -9,7 +9,8 @@
 
 namespace rt
 {
-    struct Value { DWORD flag; ULONGLONG data; };   // flag: RRF_RT_REG_DWORD or _QWORD
+    // flag: RRF_RT_REG_DWORD or _QWORD with `data`, _BINARY with `bytes`.
+    struct Value { DWORD flag; ULONGLONG data; std::string bytes = {}; };
 
     // (key path, value name) -> typed value, for RegGetValueW.
     extern std::map<std::pair<std::wstring, std::wstring>, Value> values;

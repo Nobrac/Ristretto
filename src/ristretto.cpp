@@ -29,6 +29,7 @@
 #include <windows.h>
 #include "verify.h"
 #include "store.h"
+#include "gate_record.h"
 #include <sddl.h>
 #include <cstdint>
 #include <cstdio>
@@ -42,19 +43,18 @@
 
 namespace
 {
-    const wchar_t kGatePath[]   = L"SOFTWARE\\TheAdminCafe\\Ristretto\\Gate";
     const wchar_t kConfigPath[] = L"SOFTWARE\\TheAdminCafe\\Ristretto";
 
     // Same ACL Doppio uses for its store (store.cpp, kKeySddl). The filter
-    // reads the gate as SYSTEM; a normal user cannot forge a timestamp.
+    // reads the gate as SYSTEM; a normal user cannot forge a gate.
     const wchar_t kKeySddl[]    = L"D:P(A;OICI;KA;;;SY)(A;OICI;KA;;;BA)";
 
-    // Must match ristretto_filter.cpp. The filter clamps on read as well -
-    // clamping on both sides means a value written by hand with regedit
-    // still cannot produce a gate that never closes.
-    const DWORD kWindowDefault = 300;
-    const DWORD kWindowMin     = 30;
-    const DWORD kWindowMax     = 3600;
+    // The window bounds are in gate_record.h. Filter and tool both clamp on
+    // read, so a value written by hand with regedit still cannot produce a
+    // gate that never closes.
+    using gate::kWindowDefault;
+    using gate::kWindowMin;
+    using gate::kWindowMax;
 }
 
 // Identical value to _time64(nullptr) and to the filter's NowUnix():
@@ -100,7 +100,12 @@ static void GateLog(WORD type, DWORD id, const std::wstring& text)
 // stopped re-applying it in 37a827d, because Doppio's SaveState runs on the
 // logon path; its enroll.exe repairs the ACL once per run instead. This tool
 // is a console tool like enroll.exe, so the repair stays here on purpose.
-static LSTATUS OpenProtected(const wchar_t* path, HKEY* phKey)
+//
+// REG_OPTION_VOLATILE applies when the key is created; an existing key keeps
+// what it is. Missing parent keys would become volatile along with it, so the
+// parent has to exist first: see OpenGates.
+static LSTATUS OpenProtected(const wchar_t* path, HKEY* phKey,
+                             DWORD options = REG_OPTION_NON_VOLATILE)
 {
     PSECURITY_DESCRIPTOR psd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(kKeySddl, SDDL_REVISION_1,
@@ -108,7 +113,7 @@ static LSTATUS OpenProtected(const wchar_t* path, HKEY* phKey)
         return static_cast<LSTATUS>(GetLastError());
     SECURITY_ATTRIBUTES sa = { sizeof(sa), psd, FALSE };
     DWORD disp = 0;
-    LSTATUS st = RegCreateKeyExW(HKEY_LOCAL_MACHINE, path, 0, nullptr, 0,
+    LSTATUS st = RegCreateKeyExW(HKEY_LOCAL_MACHINE, path, 0, nullptr, options,
                                  KEY_SET_VALUE | KEY_QUERY_VALUE | WRITE_DAC,
                                  &sa, phKey, &disp);
     if (st == ERROR_SUCCESS && disp == REG_OPENED_EXISTING_KEY)
@@ -131,21 +136,31 @@ static DWORD CurrentWindowSec()
     if (RegGetValueW(HKEY_LOCAL_MACHINE, kConfigPath, L"WindowSec",
                      RRF_RT_REG_DWORD, nullptr, &v, &cb) != ERROR_SUCCESS)
         return kWindowDefault;
-    if (v < kWindowMin) v = kWindowMin;
-    if (v > kWindowMax) v = kWindowMax;
-    return v;
+    return gate::ClampWindow(v);
 }
 
-static bool WriteTs(DWORD rid, uint64_t ts)   // ts = 0 deletes the value
+// The key with the open gates, created volatile: it lives in memory only and
+// is gone after a restart.
+static LSTATUS OpenGates(HKEY* phKey)
+{
+    HKEY parent = nullptr;
+    LSTATUS st = OpenProtected(kConfigPath, &parent);
+    if (st != ERROR_SUCCESS)
+        return st;
+    RegCloseKey(parent);
+    return OpenProtected(gate::kPath, phKey, REG_OPTION_VOLATILE);
+}
+
+static bool WriteGate(DWORD rid, const gate::Record* rec)   // nullptr deletes the value
 {
     HKEY k = nullptr;
-    if (OpenProtected(kGatePath, &k) != ERROR_SUCCESS)
+    if (OpenGates(&k) != ERROR_SUCCESS)
         return false;
     WCHAR value[16];
     swprintf_s(value, L"%lu", static_cast<unsigned long>(rid));  // same convention as 2FA\Rids
-    LSTATUS st = ts ? RegSetValueExW(k, value, 0, REG_QWORD,
-                                     reinterpret_cast<const BYTE*>(&ts), sizeof(ts))
-                    : RegDeleteValueW(k, value);
+    LSTATUS st = rec ? RegSetValueExW(k, value, 0, REG_BINARY,
+                                      reinterpret_cast<const BYTE*>(rec), sizeof(*rec))
+                     : RegDeleteValueW(k, value);
     RegCloseKey(k);
     return st == ERROR_SUCCESS || st == ERROR_FILE_NOT_FOUND;
 }
@@ -202,12 +217,15 @@ static int Open(const wchar_t* user, const wchar_t* codeArg)
     case tac::OtpResult::NotEnrolled:
         wprintf(L"'%s' is not enrolled in Doppio. Run enroll.exe first.\n", user);
         return 1;
+    case tac::OtpResult::Malformed:
+        wprintf(L"That is not a 6-digit code. Nothing was checked or counted.\n");
+        return 1;
     case tac::OtpResult::LockedOut:
         wprintf(L"Locked. Try again in %u minutes. "
                 L"(The gate and the logon screen share one lockout.)\n", info.minutesLeft);
         return 1;
     case tac::OtpResult::Error:
-        wprintf(L"Could not lock/read/write the 2FA state. Nothing opened.\n");
+        wprintf(L"Could not read the 2FA secret, or lock/read/write its state. Nothing opened.\n");
         return 1;
     case tac::OtpResult::Replayed:
         wprintf(L"That code was already used. Wait for the next one - and note that "
@@ -223,15 +241,16 @@ static int Open(const wchar_t* user, const wchar_t* codeArg)
         return 1;
     }
 
-    // The code is burned now (lastStep was saved). If the timestamp write
+    // The code is burned now (lastStep was saved). If writing the gate
     // fails, the user re-runs with the next code - annoying, never unsafe.
-    if (!WriteTs(rid, NowUnix()))
+    const DWORD window = CurrentWindowSec();
+    const gate::Record rec = { NowUnix(), GetTickCount64(), window, gate::kVersion };
+    if (!WriteGate(rid, &rec))
     {
-        wprintf(L"Code accepted, but the gate timestamp could not be written (elevated?).\n");
+        wprintf(L"Code accepted, but the gate could not be written (elevated?).\n");
         return 1;
     }
 
-    const DWORD window = CurrentWindowSec();
     GateLog(EVENTLOG_INFORMATION_TYPE, 300,
             std::wstring(L"Gate opened for '") + user + L"' (RID " + std::to_wstring(rid) +
             L") for " + std::to_wstring(window) + L" s.");
@@ -282,24 +301,25 @@ static int Status(const wchar_t* user)
 
     WCHAR value[16];
     swprintf_s(value, L"%lu", static_cast<unsigned long>(rid));
-    ULONGLONG ts = 0; cb = sizeof(ts);
-    if (RegGetValueW(HKEY_LOCAL_MACHINE, kGatePath, value,
-                     RRF_RT_REG_QWORD, nullptr, &ts, &cb) != ERROR_SUCCESS)
+    gate::Record rec = {}; cb = sizeof(rec);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, gate::kPath, value,
+                     RRF_RT_REG_BINARY, nullptr, &rec, &cb) != ERROR_SUCCESS ||
+        cb != sizeof(rec))
     {
-        wprintf(L"'%s': gate closed (never opened).\n", user);
+        wprintf(L"'%s': gate closed (not opened since the last restart).\n", user);
         return 0;
     }
 
-    const uint64_t now = NowUnix();
-    if (now < ts)
+    const ULONGLONG now = NowUnix(), tick = GetTickCount64();
+    ULONGLONG age = 0;
+    DWORD window = 0;
+    const bool fresh = gate::IsFresh(rec, now, tick, CurrentWindowSec(), age, window);
+    if (!fresh && (now < rec.openedUnix || tick < rec.openedTick))
     {
-        wprintf(L"'%s': clock skew, the filter treats this as closed.\n", user);
+        wprintf(L"'%s': gate closed (the clock went back since it was opened).\n", user);
         return 0;
     }
-
-    const uint64_t age    = now - ts;
-    const DWORD    window = CurrentWindowSec();
-    if (age <= window)
+    if (fresh)
         wprintf(L"'%s': gate OPEN, %llu s remaining (opened %llu s ago, window %lu s).\n",
                 user, (unsigned long long)(window - age), (unsigned long long)age,
                 static_cast<unsigned long>(window));
@@ -313,7 +333,7 @@ static int Close(const wchar_t* user)
 {
     std::wstring sid; DWORD rid = 0;
     if (!RidOf(user, sid, rid)) { wprintf(L"unknown account\n"); return 1; }
-    bool ok = WriteTs(rid, 0);
+    bool ok = WriteGate(rid, nullptr);
     if (ok)
         GateLog(EVENTLOG_INFORMATION_TYPE, 302,
                 std::wstring(L"Gate closed for '") + user + L"'.");
@@ -330,7 +350,7 @@ static int Close(const wchar_t* user)
 static int CloseAll()
 {
     HKEY k = nullptr;
-    if (OpenProtected(kGatePath, &k) != ERROR_SUCCESS)
+    if (OpenGates(&k) != ERROR_SUCCESS)
     {
         wprintf(L"Could not open the gate key (elevated?).\n");
         return 1;
@@ -359,7 +379,7 @@ static int CloseAll()
                 L" with error " + std::to_wstring(st) + L". Gates may still be open.");
         wprintf(L"closed %lu gate(s), then stopped with error %ld. Gates may still be open,\n"
                 L"check HKLM\\%s by hand.\n",
-                static_cast<unsigned long>(closed), static_cast<long>(st), kGatePath);
+                static_cast<unsigned long>(closed), static_cast<long>(st), gate::kPath);
         return 1;
     }
 
@@ -401,7 +421,8 @@ static int SetWindow(const wchar_t* arg)
                                 reinterpret_cast<const BYTE*>(&v), sizeof(v));
     RegCloseKey(k);
     if (st != ERROR_SUCCESS) { wprintf(L"write failed\n"); return 1; }
-    wprintf(L"WindowSec = %lu (active within ~5 s, no reboot)\n",
+    wprintf(L"WindowSec = %lu (active within ~5 s, no reboot). A longer window only applies\n"
+            L"to gates opened from now on, a shorter one to open gates too.\n",
             static_cast<unsigned long>(v));
     return 0;
 }

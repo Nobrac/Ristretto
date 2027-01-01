@@ -11,6 +11,7 @@
 #include <subauth.h>
 #include "filter_fakes.h"
 #include "lsa_fakes.h"
+#include "../src/gate_record.h"
 #include <cstdio>
 #include <string>
 
@@ -22,7 +23,6 @@ static const NTSTATUS kSuccess = 0x00000000L;
 static const NTSTATUS kVeto    = 0xC0000070L;    // STATUS_INVALID_WORKSTATION
 
 static const wchar_t kRids[]   = L"SOFTWARE\\TheAdminCafe\\2FA\\Rids";
-static const wchar_t kGate[]   = L"SOFTWARE\\TheAdminCafe\\Ristretto\\Gate";
 static const wchar_t kConfig[] = L"SOFTWARE\\TheAdminCafe\\Ristretto";
 
 struct Result
@@ -63,9 +63,27 @@ static bool Sane(const Result& r)
            r.logoff == 111 && r.kickoff == 222;
 }
 
-static void Gate(ULONG rid, ULONGLONG ageSec)
+static void Put(ULONG rid, const gate::Record& rec, size_t cb = sizeof(gate::Record))
 {
-    rt::values[{ kGate, std::to_wstring(rid) }] = { RRF_RT_REG_QWORD, rt::nowUnix - ageSec };
+    rt::values[{ gate::kPath, std::to_wstring(rid) }] =
+        { RRF_RT_REG_BINARY, 0, std::string(reinterpret_cast<const char*>(&rec), cb) };
+}
+
+// A gate opened ageSec ago by both clocks, for `window` seconds.
+static void Gate(ULONG rid, ULONGLONG ageSec, DWORD window = 300)
+{
+    Put(rid, { rt::nowUnix - ageSec, rt::tickMs - ageSec * 1000, window, gate::kVersion });
+}
+
+static bool Allowed()
+{
+    return Call(NetlogonNetworkInformation, 0, 1001).status == kSuccess;
+}
+
+static void Pass(LONGLONG seconds)          // time goes by on both clocks
+{
+    rt::nowUnix += seconds;
+    rt::tickMs  += seconds * 1000;
 }
 
 static void Config(const wchar_t* name, DWORD value)
@@ -103,12 +121,45 @@ int main()
     CHECK(Call(NetlogonNetworkInformation, 0, 1001).status == kVeto);   // stale
     Gate(1001, 300);
     CHECK(Call(NetlogonNetworkInformation, 0, 1001).status == kSuccess); // edge: still fresh
-    rt::values[{ kGate, L"1001" }] = { RRF_RT_REG_QWORD, rt::nowUnix + 60 };
-    CHECK(Call(NetlogonNetworkInformation, 0, 1001).status == kVeto);   // clock moved back
-    rt::values[{ kGate, L"1001" }] = { RRF_RT_REG_DWORD, rt::nowUnix };
-    CHECK(Call(NetlogonNetworkInformation, 0, 1001).status == kVeto);   // wrong type
+    rt::values[{ gate::kPath, L"1001" }] = { RRF_RT_REG_QWORD, rt::nowUnix };
+    CHECK(!Allowed());                                                  // wrong type
+    Put(1001, { rt::nowUnix, rt::tickMs, 300, gate::kVersion }, 16);
+    CHECK(!Allowed());                                                  // too short
+    Put(1001, { rt::nowUnix, rt::tickMs, 300, gate::kVersion + 1 });
+    CHECK(!Allowed());                                                  // unknown version
+    rt::values.erase({ gate::kPath, L"1001" });
+    rt::values[{ gate::kOldPath, L"1001" }] = { RRF_RT_REG_QWORD, rt::nowUnix };
+    CHECK(!Allowed());                                                  // the old key opens nothing
     Gate(4294967295u, 5);
     CHECK(Call(NetlogonNetworkInformation, 0, 4294967295u).status == kSuccess); // 10-digit RID
+
+    std::printf("-- an expired gate stays closed\n");
+    Gate(1001, 0);
+    CHECK(Allowed());
+    Pass(1200);
+    CHECK(!Allowed());                                      // 20 min later
+    rt::nowUnix -= 1140;
+    CHECK(!Allowed());                                      // wall clock back into the window
+    rt::nowUnix -= 120;
+    CHECK(!Allowed());                                      // and before the opening
+    Gate(1001, 10);
+    rt::nowUnix += 3600;
+    CHECK(!Allowed());                                      // wall clock ahead: closed early
+    Gate(1001, 10);
+    const ULONGLONG uptime = rt::tickMs;
+    rt::tickMs = 5;
+    CHECK(!Allowed());                                      // system restarted
+    rt::tickMs = uptime;
+    CHECK(Allowed());
+    Gate(1001, 200);
+    Config(L"WindowSec", 3600);
+    CHECK(Allowed());
+    Pass(200);
+    CHECK(!Allowed());                                      // raising the window does not reopen it
+    Gate(1001, 200);
+    Config(L"WindowSec", 60);
+    CHECK(!Allowed());                                      // lowering it closes earlier
+    Config(L"WindowSec", 300);
 
     std::printf("-- config: window bounds and the kill switch\n");
     Config(L"WindowSec", 10);                               // below 30 -> 30
@@ -117,9 +168,9 @@ int main()
     Gate(1001, 31);
     CHECK(Call(NetlogonNetworkInformation, 0, 1001).status == kVeto);
     Config(L"WindowSec", 999999);                           // above 3600 -> 3600
-    Gate(1001, 3600);
+    Gate(1001, 3600, 999999);                               // and so is the recorded one
     CHECK(Call(NetlogonNetworkInformation, 0, 1001).status == kSuccess);
-    Gate(1001, 3601);
+    Gate(1001, 3601, 999999);
     CHECK(Call(NetlogonNetworkInformation, 0, 1001).status == kVeto);
     Config(L"Mode", 0);                                     // kill switch
     CHECK(Call(NetlogonNetworkInformation, 0, 1001).status == kSuccess);
@@ -154,7 +205,7 @@ int main()
     fake::throwOnOpen = false;
 
     std::printf("-- robustness\n");
-    rt::values.erase({ kGate, L"1001" });                   // gate closed again
+    rt::values.erase({ gate::kPath, L"1001" });                   // gate closed again
     USER_ALL_INFORMATION ua = {};
     ua.UserId = 1001;
     CHECK(Msv1_0SubAuthenticationFilter(NetlogonNetworkInformation, nullptr, 0, &ua, nullptr,
