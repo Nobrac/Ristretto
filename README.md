@@ -29,7 +29,7 @@ logons for that account pass until it closes. Duo's remembered sessions work
 the same way, without the cloud.
 
 ```
-ristretto alice            →  TOTP checked, timestamp written
+ristretto alice            →  TOTP checked, gate opened
 net use \\host\share       →  filter sees a fresh gate, no objection
 ...5 minutes later...
 net use \\host\share       →  gate stale, STATUS_INVALID_WORKSTATION
@@ -37,7 +37,7 @@ net use \\host\share       →  gate stale, STATUS_INVALID_WORKSTATION
 
 ## Limits
 
-Ristretto is a controlled loosening of Doppio's filter. Three limits decide
+Ristretto is a controlled loosening of Doppio's filter. Four limits decide
 whether it is any use to you:
 
 1. The window covers the whole account. While a gate is open, anyone who can
@@ -51,6 +51,15 @@ whether it is any use to you:
 3. `RunAsPPL` has to be off so Windows loads the unsigned DLL. That also lets
    credential-dumping tools read passwords out of lsass memory. On a machine
    that matters, this is probably a net loss.
+4. Only NTLM network logons are gated. Two paths probably go around it:
+   - Cleartext network logons (type 8): Windows OpenSSH with a password, IIS or
+     WinRM with Basic auth. They most likely reach MSV1_0 as an interactive
+     logon level and pass with the password alone. Untested on live LSA. Set
+     `PasswordAuthentication no` in `sshd_config` and leave Basic auth off. The
+     installer warns when it finds an SSH or web server.
+   - Kerberos for local accounts (LocalKDC), if your Windows build has it and it
+     is switched on. MSV1_0 would presumably not be asked at all. Leave it off,
+     and check again after a feature update.
 
 If one account needs to reach a share, a separate non-enrolled account with
 minimal rights and a long random password is usually the better answer. It
@@ -61,7 +70,7 @@ needs no code in lsass and leaves `RunAsPPL` on.
 | Piece | Runs in | Does |
 |---|---|---|
 | `RistrettoFilter.dll` | `lsass.exe`, MSV1_0 `Auth0` slot | Vetoes a network logon for an enrolled account unless its gate is fresh |
-| `ristretto.exe` | an elevated console | Checks a TOTP through Doppio's `verify.cpp` and writes the gate timestamp |
+| `ristretto.exe` | an elevated console | Checks a TOTP through Doppio's `verify.cpp` and opens the gate |
 
 The filter checks each logon in this order; the first three exits cost at most
 one registry read:
@@ -72,6 +81,11 @@ enforcement on?                → off → no objection
 enrolled (RID)?                → no  → no objection   (unreadable index → refuse)
 gate fresh?                    → no  → veto
 ```
+
+A gate is fresh only if the wall clock and the uptime both say so, so setting
+the clock back does not reopen an expired one. `WindowSec` counts from the
+moment of opening: raising it later does not extend or reopen a gate, lowering
+it closes open ones earlier.
 
 The veto is `STATUS_INVALID_WORKSTATION`, the code Doppio's filter returns. In
 the Security log a refusal is a failed 4625; expect Sub Status `0xC0000070`,
@@ -173,27 +187,29 @@ never called and the gate does nothing.
 
 Reboot, and only then delete `RistrettoFilter.dll` from System32; lsass holds
 it until restart. The script restores `Auth0` first, so a failure halfway
-leaves the machine on Doppio's filter. It also clears open gates so a later
-reinstall cannot find a stale timestamp still inside its window.
+leaves the machine on Doppio's filter. It also closes every open gate.
 
 ## Registry
 
 | Key | Holds |
 |---|---|
 | `HKLM\SOFTWARE\TheAdminCafe\Ristretto` | `Mode` (kill switch), `WindowSec`, `PrevAuth0` |
-| `HKLM\SOFTWARE\TheAdminCafe\Ristretto\Gate` | one `REG_QWORD` per RID: the unix time its gate was opened |
+| `HKLM\SOFTWARE\TheAdminCafe\Ristretto\OpenGates` | volatile, one `REG_BINARY` per RID: when its gate was opened by wall clock and by uptime, and for how long (`src/gate_record.h`) |
 | `HKLM\SOFTWARE\TheAdminCafe\2FA\Rids` | Doppio's enrollment index, read-only to Ristretto |
 | `HKLM\SYSTEM\CurrentControlSet\Control\Lsa\MSV1_0` | `Auth0` = `RistrettoFilter` |
 
 Both Ristretto keys get `D:P(A;OICI;KA;;;SY)(A;OICI;KA;;;BA)` (SYSTEM and
-Administrators only, inheritance blocked) at install time, before any value
-is written.
+Administrators only, inheritance blocked) before any value is written. The
+installer creates the first, `ristretto.exe` the second when a gate is opened:
+it has to be volatile, so that a restart closes every gate. Older versions used
+a permanent key called `Gate`; the installer removes it.
 
 ## Layout
 
 ```
 src/ristretto_filter.cpp    the Auth0 filter (lsass: no heap, no CRT, SEH)
 src/ristretto.cpp           the gate tool
+src/gate_record.h           the stored gate and the rule for "fresh", for both
 src/RistrettoFilter.def     one export
 build-ristretto.bat         both binaries
 install-ristretto.ps1       registration, with the guards

@@ -11,7 +11,7 @@ SANITIZE := -g -fsanitize=address,undefined -fno-sanitize-recover=all
 
 SOURCES  := test_filter.cpp filter_fakes.cpp $(DOPPIO)/tests/native/lsa_fakes.cpp \
             ../src/ristretto_filter.cpp $(DOPPIO)/store_index.cpp
-HEADERS  := filter_fakes.h $(wildcard shim/*.h) $(wildcard $(DOPPIO)/tests/native/shim/*.h) \
+HEADERS  := filter_fakes.h ../src/gate_record.h $(wildcard shim/*.h) $(wildcard $(DOPPIO)/tests/native/shim/*.h) \
             $(DOPPIO)/tests/native/lsa_fakes.h $(DOPPIO)/store.h $(DOPPIO)/storekeys.h
 
 .PHONY: test clean

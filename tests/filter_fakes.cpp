@@ -6,7 +6,7 @@ namespace rt
     std::map<std::pair<std::wstring, std::wstring>, Value> values;
     LSTATUS   getStatus = ERROR_SUCCESS;
     ULONGLONG nowUnix   = 1800000000ull;
-    ULONGLONG tickMs    = 1000000ull;
+    ULONGLONG tickMs    = 100000000ull;       // a good day of uptime
 
     void Reset()
     {
@@ -29,6 +29,16 @@ LSTATUS RegGetValueW(HKEY root, LPCWSTR subKey, LPCWSTR value, DWORD flags,
         return ERROR_FILE_NOT_FOUND;
     if (!(flags & it->second.flag))
         return ERROR_UNSUPPORTED_TYPE;
+
+    if (it->second.flag == RRF_RT_REG_BINARY)
+    {
+        const std::string& b = it->second.bytes;
+        if (*cbData < b.size())
+            return ERROR_OUTOFMEMORY;
+        std::memcpy(data, b.data(), b.size());
+        *cbData = static_cast<DWORD>(b.size());
+        return ERROR_SUCCESS;
+    }
 
     const DWORD need = it->second.flag == RRF_RT_REG_QWORD ? 8 : 4;
     if (*cbData < need)

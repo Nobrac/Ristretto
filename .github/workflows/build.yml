@@ -9,7 +9,8 @@ jobs:
         with:
           submodules: true
 
-      - uses: ilammy/msvc-dev-cmd@v1
+      # Third-party, so pinned to a commit: a tag can be moved.
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         with:
           arch: x64
 
@@ -52,6 +53,28 @@ jobs:
             throw "RistrettoFilter.dll must export exactly Msv1_0SubAuthenticationFilter, found: $($exports -join ', ')"
           }
           Write-Host "Export present, and it is the only one."
+
+      # /closeall opens the gate key and with that creates it. Windows refuses a
+      # permanent subkey below a volatile key, which is the proof that a restart
+      # really closes every gate. The runner is thrown away afterwards.
+      - name: The gate key is volatile
+        shell: pwsh
+        run: |
+          & .\ristretto.exe /closeall
+          if ($LASTEXITCODE -ne 0) { throw "ristretto /closeall failed with exit code $LASTEXITCODE" }
+          $path = 'SOFTWARE\TheAdminCafe\Ristretto\OpenGates'
+          $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($path)
+          if (-not $key) { throw 'OpenGates was not created' }
+          $key.Close()
+          $permanent = $true
+          try { [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey("$path\probe").Close() }
+          catch { $permanent = $false; Write-Host "Refused, as it should be: $($_.Exception.InnerException.Message)" }
+          if ($permanent) { throw 'OpenGates is not volatile' }
+          $acl = (Get-Acl "HKLM:\$path").Sddl
+          Write-Host $acl
+          if ($acl -notmatch 'D:P' -or $acl -match ';;;(BU|WD|AU)\)') { throw 'OpenGates has the wrong ACL' }
+          [Microsoft.Win32.Registry]::LocalMachine.DeleteSubKeyTree('SOFTWARE\TheAdminCafe\Ristretto')
+          exit 0
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v6

@@ -35,8 +35,8 @@ if ($cur -ne 'RistrettoFilter') {
     $restored = '(none, value removed)'
 }
 
-# Drop any open gates so a later reinstall cannot find a stale timestamp
-# still inside its window.
+# Drop any open gates, and the key older versions kept them in.
+Remove-Item "$cfg\OpenGates" -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item "$cfg\Gate" -Recurse -Force -ErrorAction SilentlyContinue
 
 # Clear the restore marker so a reinstall records the real previous state

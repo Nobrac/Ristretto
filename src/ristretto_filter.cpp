@@ -6,8 +6,8 @@
 // from TacSubAuth (the installer saves and restores it).
 //
 // Policy: a NETWORK logon for an enrolled local account needs a fresh gate
-// timestamp (HKLM\SOFTWARE\TheAdminCafe\Ristretto\Gate\<rid>, written by
-// ristretto.exe after a TOTP check). No fresh gate -> veto, which is exactly
+// record (HKLM\SOFTWARE\TheAdminCafe\Ristretto\OpenGates\<rid>, written by
+// ristretto.exe after a TOTP check, see gate_record.h). No fresh gate -> veto, which is exactly
 // what TacSubAuth would have done anyway. Everything else: no objection.
 //
 // Same rules as Doppio's filter: runs in lsass, no heap, fixed buffers, one
@@ -52,6 +52,7 @@
 #include <subauth.h>
 
 #include "store.h"      // Doppio: tac::EnrollmentByRid, from store_index.cpp
+#include "gate_record.h"
 
 #pragma comment(lib, "advapi32.lib")
 
@@ -81,15 +82,7 @@
 
 namespace
 {
-    const wchar_t kGatePath[]   = L"SOFTWARE\\TheAdminCafe\\Ristretto\\Gate";
     const wchar_t kConfigPath[] = L"SOFTWARE\\TheAdminCafe\\Ristretto";
-
-    // Window bounds. The registry key is SYSTEM/Administrators only, so this
-    // is not a privilege boundary - it is a guard against a typo turning the
-    // gate into a permanently open door. 0xFFFFFFFF seconds is 136 years.
-    const DWORD kWindowDefault = 300;     // 5 min
-    const DWORD kWindowMin     = 30;
-    const DWORD kWindowMax     = 3600;    // 1 h
 
     const DWORD kConfigRefreshMs = 5000;
 
@@ -172,7 +165,7 @@ namespace
     // are atomic on x64, and the refresh slot is claimed with an interlocked
     // compare-exchange so only one thread does the registry read.
     volatile LONG64 g_nextCfgTick = 0;
-    volatile LONG   g_windowSec   = (LONG)kWindowDefault;
+    volatile LONG   g_windowSec   = (LONG)gate::kWindowDefault;
     volatile LONG   g_enforce     = 1;      // fail closed until told otherwise
 
     void ReadConfigThrottled()
@@ -188,11 +181,7 @@ namespace
         DWORD v = 0, cb = sizeof(v);
         if (RegGetValueW(HKEY_LOCAL_MACHINE, kConfigPath, L"WindowSec",
                          RRF_RT_REG_DWORD, nullptr, &v, &cb) == ERROR_SUCCESS)
-        {
-            if (v < kWindowMin) v = kWindowMin;
-            if (v > kWindowMax) v = kWindowMax;
-            InterlockedExchange(&g_windowSec, (LONG)v);
-        }
+            InterlockedExchange(&g_windowSec, (LONG)gate::ClampWindow(v));
 
         cb = sizeof(v);
         if (RegGetValueW(HKEY_LOCAL_MACHINE, kConfigPath, L"Mode",
@@ -221,20 +210,20 @@ namespace
         WCHAR value[12] = {};
         RidToValueName(rid, value);
 
-        ULONGLONG ts = 0;
-        DWORD cb = sizeof(ts);
-        if (RegGetValueW(HKEY_LOCAL_MACHINE, kGatePath, value,
-                         RRF_RT_REG_QWORD, nullptr, &ts, &cb) != ERROR_SUCCESS)
-            return false;               // missing or unreadable -> closed
+        gate::Record rec = {};
+        DWORD cb = sizeof(rec);
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, gate::kPath, value,
+                         RRF_RT_REG_BINARY, nullptr, &rec, &cb) != ERROR_SUCCESS ||
+            cb != sizeof(rec))
+            return false;               // missing, unreadable, wrong size -> closed
 
-        const ULONGLONG now = NowUnix();
-        if (now < ts) return false;     // clock moved back -> locked
-
-        const ULONGLONG age = now - ts;
+        ULONGLONG age = 0;
+        DWORD window = 0;
+        const bool fresh = gate::IsFresh(rec, NowUnix(), GetTickCount64(),
+                                         (DWORD)InterlockedCompareExchange(&g_windowSec, 0, 0),
+                                         age, window);
         ageSec = (ULONG)(age > 0xFFFFFFFFull ? 0xFFFFFFFFull : age);
-
-        const ULONG window = (ULONG)InterlockedCompareExchange(&g_windowSec, 0, 0);
-        return age <= (ULONGLONG)window;
+        return fresh;
     }
 
     // SAM name, for the log only. The decision runs on the RID alone.
@@ -431,7 +420,10 @@ NTSTATUS NTAPI Msv1_0SubAuthenticationFilter(
 
     // Anything that is not a network logon to this machine is out of scope,
     // including the interactive path Doppio's credential provider already
-    // owns.
+    // owns. Known gap: a cleartext network logon (type 8: Windows OpenSSH with
+    // a password, IIS or WinRM with Basic auth) most likely arrives with an
+    // interactive level too, and nothing here can tell it from the console.
+    // See the README, "Limits".
     if (!isNetwork || passthru)
         return STATUS_SUCCESS;
 
